@@ -50,17 +50,27 @@ def _parse_edit_instruction_fallback(edit_instruction: str) -> dict:
     updates: dict[str, str] = {}
 
     # Corrected HCP name patterns
+    stop_words = r"(?:and|but|sentiment|with|instead|sorry|was|is|called|named)"
     name_patterns = [
-        r"(?:Dr\.?\s*)([A-Za-z]+(?:\s+[A-Za-z]+)?)",
-        r"\b(?:name|called|is|was|actually|instead of|sorry)\s+([A-Za-z]+(?:\s+[A-Za-z]+)?)\b",
+        rf"\bname\s+was\s+actually\s+([A-Za-z]+)(?=\s+{stop_words}\b|$)",
+        rf"\bname\s+was\s+([A-Za-z]+)(?=\s+{stop_words}\b|$)",
+        rf"\bwas\s+actually\s+([A-Za-z]+)(?=\s+{stop_words}\b|$)",
+        rf"\bcalled\s+([A-Za-z]+)(?=\s+{stop_words}\b|$)",
+        rf"\bnamed\s+([A-Za-z]+)(?=\s+{stop_words}\b|$)",
+        rf"\bis\s+called\s+([A-Za-z]+)(?=\s+{stop_words}\b|$)",
+        rf"\bis\s+([A-Za-z]+)(?=\s+{stop_words}\b|$)",
+        rf"\b(?:actually|sorry)\s+([A-Za-z]+)(?=\s+{stop_words}\b|$)",
     ]
     for pattern in name_patterns:
         match = re.search(pattern, edit_instruction, re.IGNORECASE)
         if match:
             name = match.group(1).strip()
-            if name and len(name) > 1:
-                updates["hcp_name"] = " ".join(part.capitalize() for part in name.split())
-                break
+            if not name or len(name) <= 1:
+                continue
+            if name.lower() in {"the", "a", "an", "it", "this", "that", "sorry", "and"}:
+                continue
+            updates["hcp_name"] = " ".join(part.capitalize() for part in name.split())
+            break
 
     sentiment_match = re.search(r"\b(positive|neutral|negative)\b", edit_instruction, re.IGNORECASE)
     if sentiment_match:
@@ -82,13 +92,27 @@ async def _resolve_hcp_id(db: AsyncSession, hcp_id: Optional[int], hcp_name: Opt
         return hcp_id
 
     if hcp_name:
+        normalized_name = hcp_name.strip()
         if hasattr(db, "execute"):
-            result = await db.execute(select(HCP).where(HCP.name.ilike(f"%{hcp_name}%")).limit(5))
+            result = await db.execute(select(HCP).where(HCP.name.ilike(f"%{normalized_name}%")).limit(5))
             matched = result.scalars().all()
             if matched:
                 return matched[0].id
-        else:
-            return 1
+            # Create a new HCP record when a corrected name is provided but not found in the DB.
+            new_hcp = HCP(
+                name=normalized_name.title(),
+                specialty="General",
+                territory="Unknown",
+                email="",
+                phone="",
+                institution="",
+                prescribing_behavior="Unknown",
+            )
+            db.add(new_hcp)
+            await db.commit()
+            await db.refresh(new_hcp)
+            return new_hcp.id
+        return 1
 
     if raw_notes:
         for token in re.findall(r"(?:Dr\.|Dr|[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2})", raw_notes):
@@ -289,11 +313,13 @@ Valid fields: hcp_name, interaction_type, date, topics_discussed, sentiment (Pos
             continue
         if field == "hcp_name":
             # resolve name to id and update interaction.hcp_id; also return the name
-            resolved = await _resolve_hcp_id(db, None, value, "")
-            if resolved:
-                interaction.hcp_id = resolved
-                applied_updates["hcp_id"] = resolved
-                applied_updates["hcp_name"] = value
+            normalized_name = str(value).strip()
+            if normalized_name:
+                resolved = await _resolve_hcp_id(db, None, normalized_name, "")
+                if resolved:
+                    interaction.hcp_id = resolved
+                    applied_updates["hcp_id"] = resolved
+                    applied_updates["hcp_name"] = normalized_name.title()
         elif field == "hcp_id":
             interaction.hcp_id = int(value)
             applied_updates["hcp_id"] = int(value)
@@ -304,12 +330,36 @@ Valid fields: hcp_name, interaction_type, date, topics_discussed, sentiment (Pos
     await db.commit()
     await db.refresh(interaction)
 
+    # Retrieve the current HCP name for the interaction after the edit.
+    hcp_name_val = current_hcp_name
+    if hasattr(db, "execute"):
+        hcp_r = await db.execute(select(HCP).where(HCP.id == interaction.hcp_id))
+        hcp_obj = hcp_r.scalar_one_or_none()
+        if hcp_obj and getattr(hcp_obj, "name", None):
+            hcp_name_val = hcp_obj.name
+
+    interaction_data = {
+        "hcp_id": interaction.hcp_id,
+        "hcp_name": hcp_name_val,
+        "interaction_type": interaction.interaction_type,
+        "date": interaction.date,
+        "time": interaction.time,
+        "attendees": interaction.attendees,
+        "topics_discussed": interaction.topics_discussed,
+        "sentiment": interaction.sentiment,
+        "outcomes": interaction.outcomes,
+        "follow_up_actions": interaction.follow_up_actions,
+        "samples_shared": interaction.samples_shared,
+        "samples_count": interaction.samples_count,
+    }
+
     # Return the actual updated values so frontend can auto-fill the form
     return {
         "status": "success",
         "interaction_id": interaction_id,
         "updated_fields": applied_updates,
         "message": f"Interaction #{interaction_id} updated. Changed: {', '.join(applied_updates.keys())}",
+        **interaction_data,
     }
 
 
